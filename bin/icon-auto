@@ -1,0 +1,368 @@
+#!/bin/bash
+
+# Usage: icon-auto [--source <file> [--drop <color>]] [--max-colors <n>] <icon-name> <out.svg.tpl>
+#        icon-auto --find <icon-name>
+#
+# Part of the Themed App Icons plugin for Omarchy.
+
+# Draws an app's own logo as a template of shapes in the theme's colors: the
+# logo's colors are gathered into two, or three when the third is a small
+# detail, over a hard shadow of the logo's whole silhouette, the way
+# Papercraft draws a brand's logo. The roles come from the roles script:
+#
+#   its largest color   icon_main
+#   the next            icon_accent, the same for every icon
+#   a small third       icon_third, for details only
+#
+# A template holds only shapes, so a theme switch recolors it (themed-icons
+# draw) without reading the logo again. themed-icons decides which apps get
+# one.
+#
+# The icon is the one the app ships in hicolor, an icon theme or pixmaps,
+# never a drawing linked in over it. With --find, only its path is printed.
+# With --source, the drawing is read from that file instead, and --drop takes
+# one color out of it (the icon set's own hard shadow, drawn in a color
+# nothing else uses). With --max-colors, a logo of more colors is left alone
+# (exit 3).
+
+set -o pipefail
+
+SIZE=256
+COLORS=4
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/themed-icons"
+# What the icon set and this plugin draw, linked over the apps' own icons.
+DRAWN=("$HOME/.local/state/omarchy/current/icons" "$STATE/drawn")
+
+# Whether a file is a link to a drawing rather than an app's own icon.
+drawn_link() {
+  local target dir
+  [[ -L $1 ]] || return 1
+  target=$(readlink -f -- "$1")
+  for dir in "${DRAWN[@]}"; do
+    [[ $target == "$dir"/* ]] && return 0
+  done
+  return 1
+}
+
+# The app's own icon: its scalable drawing, else its largest raster.
+find_icon() {
+  local name="$1" dir file best="" best_size=0 size
+
+  [[ -n $name && $name != */* && $name != .* ]] || return 1
+
+  # An app's own icon that themed-icons moved aside to make room.
+  file="$STATE/originals/$name.svg"
+  if [[ -f $file ]]; then
+    printf '%s\n' "$file"
+    return 0
+  fi
+
+  for dir in "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor" /usr/share/icons/hicolor; do
+    file="$dir/scalable/apps/$name.svg"
+    if [[ -f $file ]] && ! drawn_link "$file"; then
+      printf '%s\n' "$file"
+      return 0
+    fi
+  done
+
+  for dir in "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor" /usr/share/icons/hicolor; do
+    for file in "$dir"/*/apps/"$name".png; do
+      [[ -f $file ]] || continue
+      size=${file%/apps/*}
+      size=${size##*/}
+      size=${size%%x*}
+      [[ $size =~ ^[0-9]+$ ]] || continue
+      if (( size > best_size )); then
+        best=$file
+        best_size=$size
+      fi
+    done
+  done
+  if [[ -n $best ]]; then
+    printf '%s\n' "$best"
+    return 0
+  fi
+
+  for file in /usr/share/pixmaps/"$name".svg /usr/share/pixmaps/"$name".png; do
+    if [[ -f $file ]]; then
+      printf '%s\n' "$file"
+      return 0
+    fi
+  done
+
+  # A generic icon from an icon theme, such as preferences-system: its
+  # scalable drawing, else its largest raster, from any theme but the high
+  # contrast one and never a symbolic outline.
+  best=""
+  best_size=0
+  for file in /usr/share/icons/*/scalable/*/"$name".svg /usr/share/icons/*/*/*/"$name".png; do
+    [[ -f $file && $file != */HighContrast/* && $file != *-symbolic* ]] || continue
+    if [[ $file == *.svg ]]; then
+      printf '%s\n' "$file"
+      return 0
+    fi
+    size=${file%/*/*}
+    size=${size##*/}
+    size=${size%%x*}
+    size=${size%%@*}
+    [[ $size =~ ^[0-9]+$ ]] || continue
+    if (( size > best_size )); then
+      best=$file
+      best_size=$size
+    fi
+  done
+  if [[ -n $best ]]; then
+    printf '%s\n' "$best"
+    return 0
+  fi
+
+  return 1
+}
+
+if [[ ${1:-} == "--find" ]]; then
+  find_icon "${2:-}"
+  exit
+fi
+
+SOURCE=""
+DROP=""
+MAX_COLORS=""
+while [[ ${1:-} == --* ]]; do
+  case $1 in
+    --max-colors) MAX_COLORS="${2:-}"; shift 2 ;;
+    --source) SOURCE="${2:-}"; shift 2 ;;
+    --drop) DROP="${2:-}"; shift 2 ;;
+    *) break ;;
+  esac
+done
+
+NAME="${1:-}"
+OUT="${2:-}"
+
+if [[ -z $NAME || -z $OUT ]]; then
+  echo "Usage: icon-auto [--source <file> [--drop <color>]] <icon-name> <out.svg.tpl>" >&2
+  exit 1
+fi
+
+command -v magick >/dev/null && command -v rsvg-convert >/dev/null || exit 1
+
+if [[ -n $SOURCE ]]; then
+  [[ -f $SOURCE ]] || exit 1
+  src=$SOURCE
+else
+  src=$(find_icon "$NAME") || exit 1
+fi
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# The logo, square and on transparency.
+if [[ $src == *.svg ]]; then
+  rsvg-convert -w "$SIZE" -h "$SIZE" --keep-aspect-ratio "$src" -o "$work/raw.png" 2>/dev/null || exit 1
+else
+  cp "$src" "$work/raw.png" || exit 1
+fi
+drop=()
+[[ -n $DROP ]] && drop=(-fuzz 3% -transparent "$DROP")
+magick "$work/raw.png" -strip "${drop[@]}" -background none -resize "${SIZE}x${SIZE}" -gravity center \
+  -extent "${SIZE}x${SIZE}" -alpha set "PNG32:$work/logo.png" 2>/dev/null || exit 1
+magick "$work/logo.png" -alpha extract "$work/alpha.png" || exit 1
+
+# The logo's colors: quantized to a few with its transparency, which takes
+# one of them, left out of the count.
+magick "$work/logo.png" +dither -colors $((COLORS + 1)) "PNG32:$work/quant.png" || exit 1
+
+# Counted from a finer reading than the one drawn, so a few small colors are
+# not taken for one: each color that covers a part worth drawing, with the
+# colors close to it, such as its other shades, counted once.
+real=$(
+  magick "$work/logo.png" +dither -colors 9 -format %c histogram:info:- |
+    awk '
+      function h(x) { return index("0123456789abcdef", tolower(x)) - 1 }
+      function ch(c, i) { return (h(substr(c, i, 1)) * 16 + h(substr(c, i + 1, 1))) / 255 }
+      function d(a, b,    i, s, x) { s = 0; for (i = 2; i <= 6; i += 2) { x = ch(a, i) - ch(b, i); s += x * x }; return s }
+      function hs(c,    r, g, b, mx, mn, dd) {
+        r = ch(c, 2); g = ch(c, 4); b = ch(c, 6)
+        mx = r > g ? (r > b ? r : b) : (g > b ? g : b); mn = r < g ? (r < b ? r : b) : (g < b ? g : b)
+        dd = mx - mn; C = dd; L = (mx + mn) / 2
+        if (dd == 0) H = 0; else if (mx == r) H = 60 * (((g - b) / dd) % 6); else if (mx == g) H = 60 * ((b - r) / dd + 2); else H = 60 * ((r - g) / dd + 4)
+        if (H < 0) H += 360
+      }
+      # Shades of one hue, as in a gradient, count once, as when drawn.
+      function shade(a, b,    ha, ca, la, gap) {
+        hs(a); ha = H; ca = C; la = L
+        hs(b); gap = ha - H; if (gap < 0) gap = -gap; if (gap > 180) gap = 360 - gap
+        if (ca >= 0.1 && C >= 0.1) return gap < 25 && la - L < 0.3 && L - la < 0.3
+        if (ca < 0.1 && C < 0.1) return (la - L < 0.3 && L - la < 0.3)
+        return 0
+      }
+      # Whether a color lies on the way between two counted ones.
+      function blend(c,    p, q, i, t, num, den, x, s) {
+        for (p = 1; p <= m; p++) for (q = p + 1; q <= m; q++) {
+          num = 0; den = 0
+          for (i = 2; i <= 6; i += 2) { num += (ch(c, i) - ch(kept[p], i)) * (ch(kept[q], i) - ch(kept[p], i)); den += (ch(kept[q], i) - ch(kept[p], i)) ^ 2 }
+          if (den == 0) continue
+          t = num / den
+          if (t <= 0 || t >= 1) continue
+          s = 0
+          for (i = 2; i <= 6; i += 2) { x = ch(kept[p], i) + t * (ch(kept[q], i) - ch(kept[p], i)) - ch(c, i); s += x * x }
+          if (s < 0.01) return 1
+        }
+        return 0
+      }
+      {
+        if (!match($0, /#[0-9A-Fa-f]{8}/)) next
+        c = substr($0, RSTART, 9)
+        if (index("01234567", toupper(substr(c, 8, 1)))) next
+        n++; hex[n] = substr(c, 1, 7); count[n] = $1 + 0; total += count[n]
+      }
+      END {
+        # Largest first, so a blend on the edge between two colors, which
+        # lies between them, is never counted as a color of its own.
+        for (i = 1; i <= n; i++) order[i] = i
+        for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (count[order[j]] > count[order[i]]) { x = order[i]; order[i] = order[j]; order[j] = x }
+        for (k = 1; k <= n; k++) {
+          i = order[k]
+          if (count[i] < total * 0.01) continue
+          for (j = 1; j <= m; j++) if (d(hex[i], kept[j]) < 0.06 || shade(hex[i], kept[j])) break
+          if (j <= m) continue
+          if (count[i] < total * 0.06 && blend(hex[i])) continue
+          kept[++m] = hex[i]
+        }
+        print m + 0
+      }'
+)
+[[ -z $MAX_COLORS ]] || (( real <= MAX_COLORS )) || exit 3
+
+# Those colors gathered into three groups at most: a speck of a color joins
+# the color nearest it, then the two nearest groups join until three are left.
+# Each color prints the role its group is drawn in, by the area it covers: the
+# largest the main color, the next the accent, and a small third the third.
+mapfile -t colors < <(
+  magick "$work/quant.png" -format %c histogram:info:- |
+    awk -v work="$work" '
+      function h(x) { return index("0123456789abcdef", tolower(x)) - 1 }
+      function ch(c, i) { return (h(substr(c, i, 1)) * 16 + h(substr(c, i + 1, 1))) / 255 }
+      function d(a, b,    i, s, x) { s = 0; for (i = 2; i <= 6; i += 2) { x = ch(a, i) - ch(b, i); s += x * x }; return s }
+      # The distance of two groups: that of their nearest colors.
+      function gd(a, b,    i, j, best, x) {
+        best = 9
+        for (i = 1; i <= n; i++) if (grp[i] == a) for (j = 1; j <= n; j++) if (grp[j] == b) { x = d(hex[i], hex[j]); if (x < best) best = x }
+        return best
+      }
+      {
+        if (!match($0, /#[0-9A-Fa-f]{8}/)) next
+        c = substr($0, RSTART, 9)
+        if (index("01234567", toupper(substr(c, 8, 1)))) next
+        n++; hex[n] = substr(c, 1, 7); count[n] = $1 + 0; total += count[n]; grp[n] = n
+      }
+      END {
+        if (!n) exit 1
+        groups = n
+        # The same color at another opacity, as on a soft edge, is that color,
+        # and so is another shade of the same hue, as in a gradient.
+        for (i = 2; i <= n; i++) for (j = 1; j < i; j++) if (grp[j] == j && (d(hex[i], hex[j]) < 0.003 || shade(hex[i], hex[j]))) { grp[i] = j; groups--; break }
+        for (i = 1; i <= n; i++) {
+          if (grp[i] != i || count[i] >= total * 0.03) continue
+          best = 0; bd = 9
+          for (j = 1; j <= n; j++) if (j != i && count[j] >= total * 0.03 && (x = d(hex[i], hex[j])) < bd) { bd = x; best = j }
+          if (best) { grp[i] = grp[best]; groups-- }
+        }
+        while (groups > 3) {
+          ba = 0; bb = 0; bd = 9
+          for (a = 1; a <= n; a++) for (b = a + 1; b <= n; b++) {
+            if (!live(a) || !live(b)) continue
+            if ((x = gd(a, b)) < bd) { bd = x; ba = a; bb = b }
+          }
+          for (i = 1; i <= n; i++) if (grp[i] == bb) grp[i] = ba
+          groups--
+        }
+        # The groups by the area they cover, largest first.
+        for (i = 1; i <= n; i++) gc[grp[i]] += count[i]
+        for (g in gc) list[++m] = g
+        for (i = 1; i <= m; i++) for (j = i + 1; j <= m; j++) if (gc[list[j]] > gc[list[i]]) { x = list[i]; list[i] = list[j]; list[j] = x }
+        # A third color only for a small detail; a larger one joins the
+        # nearer of the other two.
+        if (m == 3 && gc[list[3]] > total * 0.15) {
+          into = gd(list[3], list[1]) <= gd(list[3], list[2]) ? list[1] : list[2]
+          for (i = 1; i <= n; i++) if (grp[i] == list[3]) grp[i] = into
+          m = 2
+        }
+        role[list[1]] = "icon_main"
+        role[list[2]] = "icon_accent"
+        if (m == 3) role[list[3]] = "icon_third"
+        for (i = 1; i <= n; i++) print hex[i] "\t" role[grp[i]]
+      }
+      function live(g,    i) { for (i = 1; i <= n; i++) if (grp[i] == g) return 1; return 0 }
+      function hs(c,    r, g, b, mx, mn, dd) {
+        r = ch(c, 2); g = ch(c, 4); b = ch(c, 6)
+        mx = r > g ? (r > b ? r : b) : (g > b ? g : b); mn = r < g ? (r < b ? r : b) : (g < b ? g : b)
+        dd = mx - mn; C = dd; L = (mx + mn) / 2; S = dd == 0 ? 0 : dd / (1 - (2 * L - 1 < 0 ? 1 - 2 * L : 2 * L - 1))
+        if (dd == 0) H = 0; else if (mx == r) H = 60 * (((g - b) / dd) % 6); else if (mx == g) H = 60 * ((b - r) / dd + 2); else H = 60 * ((r - g) / dd + 4)
+        if (H < 0) H += 360
+      }
+      # Chroma, not saturation, says how vivid a color is: saturation runs
+      # high on a near white or a near black.
+      function shade(a, b,    ha, ca, la, gap) {
+        hs(a); ha = H; ca = C; la = L
+        hs(b); gap = ha - H; if (gap < 0) gap = -gap; if (gap > 180) gap = 360 - gap
+        # Two colors of a hue, however light or dark, or two greys close in
+        # lightness; never a vivid color and a grey, nor black and white.
+        if (ca >= 0.1 && C >= 0.1) return gap < 25 && la - L < 0.3 && L - la < 0.3
+        if (ca < 0.1 && C < 0.1) return (la - L < 0.3 && L - la < 0.3)
+        return 0
+      }
+    '
+)
+
+(( ${#colors[@]} > 0 )) || exit 1
+
+# A logo of more colors than asked for is left alone, for a drawing that
+# keeps its shape in two.
+
+# Each color's own pixels, picked by their distance from it so a dark color
+# never takes in the dark around it, and softened by the logo's alpha; the
+# colors of one group are added into one mask.
+declare -A group_mask=()
+for i in "${!colors[@]}"; do
+  IFS=$'\t' read -r color role <<<"${colors[$i]}"
+  magick "$work/quant.png" -alpha off \( +clone -fill "$color" -colorize 100 \) \
+    -compose Difference -composite -colorspace Gray -threshold 1% -negate \
+    "$work/alpha.png" -compose Multiply -composite "$work/color$i.png" || exit 1
+  if [[ -n ${group_mask[$role]:-} ]]; then
+    magick "${group_mask[$role]}" "$work/color$i.png" -compose Plus -composite "${group_mask[$role]}" || exit 1
+  else
+    group_mask[$role]="$work/$role.png"
+    cp "$work/color$i.png" "${group_mask[$role]}"
+  fi
+done
+
+# One layer per role; the regions never overlap, so the order is only for reading.
+layers=""
+for role in icon_main icon_accent icon_third; do
+  [[ -n ${group_mask[$role]:-} ]] || continue
+  magick "${group_mask[$role]}" -colorspace Gray "PNG8:$work/region-$role.png" || exit 1
+  layers+="    <mask id=\"$role\" maskUnits=\"userSpaceOnUse\" x=\"0\" y=\"0\" width=\"$SIZE\" height=\"$SIZE\"><image width=\"$SIZE\" height=\"$SIZE\" href=\"data:image/png;base64,$(base64 -w0 "$work/region-$role.png")\"/></mask>"$'\n'
+  layers+="    <rect width=\"$SIZE\" height=\"$SIZE\" fill=\"{{ $role }}\" mask=\"url(#$role)\"/>"$'\n'
+done
+
+magick "$work/alpha.png" "PNG8:$work/silhouette.png" || exit 1
+
+# The title is the icon's name, kept to what is safe inside XML.
+title=$(LC_ALL=C tr -cd 'A-Za-z0-9._ -' <<<"$NAME")
+
+mkdir -p "$(dirname -- "$OUT")"
+tmp=$(mktemp "$OUT.XXXXXX") || exit 1
+cat >"$tmp" <<EOF
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>$title</title>
+  <desc>Drawn by the Themed App Icons plugin from the app's own icon: its colors in the theme's main, accent and third colors, over a hard shadow of its silhouette.</desc>
+  <defs>
+    <mask id="silhouette" maskUnits="userSpaceOnUse" x="0" y="0" width="$SIZE" height="$SIZE"><image width="$SIZE" height="$SIZE" href="data:image/png;base64,$(base64 -w0 "$work/silhouette.png")"/></mask>
+  </defs>
+  <g transform="translate(40 40) scale($(awk -v s="$SIZE" 'BEGIN { printf "%.4f", 432 / s }'))">
+    <rect width="$SIZE" height="$SIZE" fill="{{ icon_shadow }}" mask="url(#silhouette)" transform="translate(0 6)"/>
+$layers  </g>
+</svg>
+EOF
+mv -f "$tmp" "$OUT"

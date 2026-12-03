@@ -1,0 +1,88 @@
+#!/bin/bash
+
+# Usage: roles <theme dir>
+#
+# Prints the colors the app icons are drawn in, one "role<TAB>#rrggbb" line
+# each: Omarchy's own icon roles (omarchy-theme-icon-palette), and three more
+# this plugin draws app logos in:
+#
+#   icon_on_main   the dark, or in a light theme the light, that reads on
+#                  icon_main
+#   icon_accent    the one color beside icon_main in every icon: the theme's
+#                  mark, orange or red that stands apart from icon_main by hue
+#                  or lightness, else icon_on_main
+#   icon_third     the small details of a logo of three colors: icon_on_main,
+#                  or icon_mark when the accent is already icon_on_main
+#
+# A theme can set any of them in its colors.toml. Prints nothing when the
+# theme's colors can't be read.
+#
+# Part of the Themed App Icons plugin for Omarchy.
+
+THEME="${1:-$HOME/.local/state/omarchy/current/theme}"
+COLORS="$THEME/colors.toml"
+[[ -f $COLORS ]] || exit 1
+
+{
+  # The theme's own keys first, so one it sets wins over a derived color.
+  omarchy-theme-color --file "$COLORS" --raw | sed 's/^/raw_/'
+  {
+    omarchy-theme-color --file "$COLORS" --all
+    omarchy-theme-color --file "$COLORS" --raw | sed 's/^/raw_/'
+  } | omarchy-theme-icon-palette
+} | awk -F '\t' '
+  function hex(c) { return index("0123456789abcdef", tolower(c)) - 1 }
+  function channel(color, i) { return (hex(substr(color, i, 1)) * 16 + hex(substr(color, i + 1, 1))) / 255 }
+  function is_hex(color) { return color ~ /^#[0-9A-Fa-f]{6}$/ }
+  function lin(v) { return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ^ 2.4 }
+  function lum(c) { return 0.2126 * lin(channel(c, 2)) + 0.7152 * lin(channel(c, 4)) + 0.0722 * lin(channel(c, 6)) }
+  function ratio(a, b,    x) { x = (lum(a) + 0.05) / (lum(b) + 0.05); return x < 1 ? 1 / x : x }
+  function hls(c,    r, g, b, mx, mn, d) {
+    r = channel(c, 2); g = channel(c, 4); b = channel(c, 6)
+    mx = r > g ? (r > b ? r : b) : (g > b ? g : b); mn = r < g ? (r < b ? r : b) : (g < b ? g : b)
+    d = mx - mn; L = (mx + mn) / 2
+    S = d == 0 ? 0 : (L > 0.5 ? d / (2 - mx - mn) : d / (mx + mn))
+    if (d == 0) H = 0; else if (mx == r) H = 60 * (((g - b) / d) % 6); else if (mx == g) H = 60 * ((b - r) / d + 2); else H = 60 * ((r - g) / d + 4)
+    if (H < 0) H += 360
+  }
+  function sat(c) { hls(c); return S }
+  function hue(c) { hls(c); return H }
+  function gap(a, b,    d) { d = hue(a) - hue(b); if (d < 0) d = -d; return d > 180 ? 360 - d : d }
+
+  $1 ~ /^raw_icon_/ { own[substr($1, 5)] = $2; next }
+  $1 ~ /^raw_/ { next }
+  { role[$1] = $2; order[++n] = $1 }
+
+  END {
+    if (!is_hex(role["icon_main"])) exit 1
+
+    # What reads on the main color: the darkest neutral, or the one that
+    # stands out most when the darkest is too close to it.
+    split("icon_paper icon_ink icon_body icon_contrast icon_shadow", neutrals, " ")
+    on_main = role["icon_shadow"]
+    for (i in neutrals) if (lum(role[neutrals[i]]) < lum(on_main)) on_main = role[neutrals[i]]
+    if (ratio(role["icon_main"], on_main) < 3) {
+      for (i in neutrals) if (ratio(role["icon_main"], role[neutrals[i]]) > ratio(role["icon_main"], on_main)) on_main = role[neutrals[i]]
+    }
+    if (is_hex(own["icon_on_main"])) on_main = own["icon_on_main"]
+
+    # The accent: the first of the mark, the orange and the red that stands
+    # apart from the main color, by its hue or by its lightness.
+    split("icon_mark icon_orange icon_red", accents, " ")
+    accent = on_main
+    for (i = 1; i <= 3; i++) {
+      c = role[accents[i]]
+      if (!is_hex(c)) continue
+      if ((gap(c, role["icon_main"]) >= 60 && sat(c) >= 0.2 && sat(role["icon_main"]) >= 0.2) || ratio(c, role["icon_main"]) >= 1.6) { accent = c; break }
+    }
+    if (is_hex(own["icon_accent"])) accent = own["icon_accent"]
+
+    third = accent == on_main ? role["icon_mark"] : on_main
+    if (is_hex(own["icon_third"])) third = own["icon_third"]
+
+    for (i = 1; i <= n; i++) print order[i] "\t" role[order[i]]
+    print "icon_on_main\t" on_main
+    print "icon_accent\t" accent
+    print "icon_third\t" third
+  }
+'
