@@ -49,14 +49,15 @@ lock() {
 
 # Whether a link at an app's icon spot is one a drawing may replace: missing,
 # broken, or put there by Omarchy's icon set, its local-model fallbacks, or
-# this plugin. Anything else is the user's own.
+# this plugin, to a drawing or to an app's moved-aside icon. Anything else is
+# the user's own.
 replaceable() {
   local spot=$1 target
   [[ -e $spot || -L $spot ]] || return 0
   [[ -L $spot ]] || return 1
   [[ -e $spot ]] || return 0
   target=$(readlink -- "$spot")
-  [[ $target == "$SET_ICONS"/* || $target == "$DRAWN"/* || $target == */omarchy/agent-local/icons/* ]]
+  [[ $target == "$SET_ICONS"/* || $target == "$DRAWN"/* || $target == "$ORIGINALS"/* || $target == */omarchy/agent-local/icons/* ]]
 }
 
 # Whether an icon of this name comes with a package, outside the user's dir.
@@ -82,12 +83,15 @@ restore() {
 }
 
 # A spot this plugin linked, handed back: to the icon set's drawing when it
-# has one, else emptied so the app's own icon shows.
+# has one, to the app's own icon when it was moved aside for the drawing, else
+# emptied so the app's own icon shows.
 unlink_drawing() {
   local name=$1 spot="$LINKS/$1.svg"
   [[ -L $spot && $(readlink -- "$spot") == "$DRAWN/$name.svg" ]] || return 1
   if [[ -f $SET_ICONS/$name.svg ]]; then
     ln -sfn "$SET_ICONS/$name.svg" "$spot"
+  elif [[ -f $ORIGINALS/$name.svg ]]; then
+    ln -sfn "$ORIGINALS/$name.svg" "$spot"
   else
     rm -f "$spot"
   fi
@@ -112,9 +116,13 @@ announce() {
 }
 
 # The name an icon given as a path is drawn under: omarchy-path and the path,
-# every run of other characters a dash.
+# every run of other characters a dash, then the first 8 hex digits of the
+# path's MD5, so /opt/foo-bar and /opt/foo_bar don't share a drawing. A dock
+# that shows these works the name out the same way.
 path_name() {
-  printf 'omarchy-path%s\n' "$(LC_ALL=C sed -E 's/[^A-Za-z0-9]+/-/g; s/-$//' <<<"$1")"
+  local hash
+  hash=$(printf '%s' "$1" | md5sum)
+  printf 'omarchy-path%s-%s\n' "$(LC_ALL=C sed -E 's/[^A-Za-z0-9]+/-/g; s/-$//' <<<"$1")" "${hash:0:8}"
 }
 
 # The Icon= of every desktop entry a launcher lists, as a name, or as a path
